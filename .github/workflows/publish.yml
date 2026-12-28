@@ -1,21 +1,7 @@
 name: publish
 
-# Publishes to npm when a `vX.Y.Z` tag is pushed.
-#
-# No token: npm trusts this workflow through Trusted Publishing (OIDC). The
-# relationship is registered once with
-#   npm trust github dep-cooldown --file publish.yml --repo OrtaMarco/dep-cooldown --allow-publish
-# and has to be registered again if this file is renamed. `id-token: write` is
-# what lets Actions mint the OIDC token npm exchanges, and provenance comes with
-# it: npm shows which commit and which workflow built the tarball.
-#
-# That same permission is how Shai-Hulud published from TanStack's own runner in
-# May 2026: the payload ran inside the job that could mint the token. So the
-# work is split. `build` installs, compiles, tests and packs with no token in
-# reach; `publish` holds `id-token: write`, installs nothing from the lockfile,
-# runs no build and no lifecycle script, and publishes the exact tarball `build`
-# produced. There is no manual trigger: only a tag that matches package.json.
-
+# Build inside an isolated container. Only the host can obtain the npm OIDC
+# token. No Actions artifacts, checkout credentials or host mounts are needed.
 on:
   push:
     tags: ['v*']
@@ -24,66 +10,41 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    outputs:
-      tarball: ${{ steps.pack.outputs.tarball }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: The tag must match package.json
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          PKG="$(node -p "require('./package.json').version")"
-          if [ "$TAG" != "$PKG" ]; then
-            echo "Tag v$TAG does not match version $PKG in package.json" >&2
-            exit 1
-          fi
-
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm run build
-      - run: node --test test/*.test.js
-
-      - id: pack
-        run: |
-          TARBALL="$(npm pack --ignore-scripts --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s)[0].filename))")"
-          sha512sum "$TARBALL"
-          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tarball
-          path: ${{ steps.pack.outputs.tarball }}
-          if-no-files-found: error
-          retention-days: 7
-
   publish:
-    needs: build
     runs-on: ubuntu-latest
-    # Add required reviewers to this environment in the repository settings to
-    # turn every release into a manual approval.
     environment: npm
     permissions:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
-
-      # Trusted Publishing needs npm >= 11.5.1 and Node 22 ships npm 10. Pinned
-      # to an exact, weeks-old release: this job must not fetch a fresh one.
       - run: npm install -g --ignore-scripts npm@11.19.1
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: tarball
-
-      # Publishing a tarball runs no lifecycle scripts.
-      - run: npm publish "./${{ needs.build.outputs.tarball }}" --access public
+      - name: Test and package the tagged source without runner credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version package.json)"
+          test "$(jq -r .name package.json)" = dep-cooldown
+          # Node 24.21.0 on Alpine 3.24. The container gets only tracked files.
+          git archive HEAD | docker run --rm -i --user node --cap-drop ALL \
+            --security-opt no-new-privileges --workdir /home/node \
+            node@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 \
+            sh -ec '
+              mkdir project && cd project
+              tar -xf -
+              npm ci --ignore-scripts --no-audit --no-fund >&2
+              npm run typecheck >&2
+              npm run build >&2
+              node --test test/*.test.js >&2
+              file=$(npm pack --ignore-scripts --silent)
+              cat "$file"
+            ' > "$RUNNER_TEMP/package.tgz"
+          tar -xzOf "$RUNNER_TEMP/package.tgz" package/package.json |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.name == "dep-cooldown" and ("v" + .version == $tag)'
+      - name: Publish the tested package without lifecycle scripts
+        run: npm publish "$RUNNER_TEMP/package.tgz" --ignore-scripts --access public
